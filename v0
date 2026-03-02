@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""
+countCars.py — Vehicle counting pipeline for edge deployment.
+
+Processes a video file and counts vehicles per frame using a YOLO object
+detection model.  Designed to run on NVIDIA Jetson devices inside a Docker
+container.
+
+Usage:
+    python3 countCars.py --video data/niu00.mp4 --output logs/
+    python3 countCars.py --video data/niu00.mp4 --model yolov8n.pt --confidence 0.5
+    python3 countCars.py --video data/niu00.mp4 --device cuda --maxFrames 200
+"""
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+from ultralytics import YOLO
+
+# ---------------------------------------------------------------------------
+# COCO class IDs for vehicles (https://docs.ultralytics.com/datasets/detect/coco/)
+# ---------------------------------------------------------------------------
+VEHICLE_CLASSES = {
+    2: "car",
+    3: "motorcycle",
+    5: "bus",
+    7: "truck",
+}
+
+
+# ===================================================================== #
+#  Provided helpers — do NOT modify                                      #
+# ===================================================================== #
+
+def parseArgs():
+    """Parse command-line arguments."""
+    p = argparse.ArgumentParser(
+        description="Count vehicles in video using YOLO on a Jetson edge device"
+    )
+    p.add_argument("--video", required=True,
+                   help="Path to input video file (or camera index / RTSP URL)")
+    p.add_argument("--model", default="yolov8n.pt",
+                   help="YOLO model name or path (default: yolov8n.pt)")
+    p.add_argument("--confidence", type=float, default=0.5,
+                   help="Detection confidence threshold (default: 0.5)")
+    p.add_argument("--output", default="logs",
+                   help="Output directory for results (default: logs/)")
+    p.add_argument("--device", choices=["cpu", "cuda", "auto"], default="auto",
+                   help="Inference device (default: auto)")
+    p.add_argument("--saveFrames", type=int, default=5,
+                   help="Number of annotated frames to save (default: 5)")
+    p.add_argument("--maxFrames", type=int, default=0,
+                   help="Max frames to process, 0 = all (default: 0)")
+    return p.parse_args()
+
+
+def saveAnnotatedFrame(frame, detections, frameNum, outputDir):
+    """Draw bounding boxes on *frame* and write it to *outputDir*."""
+    colors = {
+        "car":        (0, 255, 0),
+        "truck":      (255, 0, 0),
+        "bus":        (0, 165, 255),
+        "motorcycle": (255, 0, 255),
+    }
+    annotated = frame.copy()
+    for det in detections:
+        x1, y1, x2, y2 = [int(c) for c in det["bbox"]]
+        color = colors.get(det["className"], (255, 255, 255))
+        label = f"{det['className']} {det['confidence']:.2f}"
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(annotated, label, (x1, y1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    path = os.path.join(outputDir, f"detection_frame{frameNum:06d}.png")
+    cv2.imwrite(path, annotated)
+
+
+def saveResults(frameCounts, outputDir):
+    """Write per-frame vehicle counts to CSV and a summary to JSON."""
+    os.makedirs(outputDir, exist_ok=True)
+
+    # --- Per-frame CSV ---
+    csvPath = os.path.join(outputDir, "carCounts.csv")
+    fields = ["frame", "timestamp", "car", "truck", "bus", "motorcycle", "total"]
+    with open(csvPath, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for row in frameCounts:
+            w.writerow({k: row[k] for k in fields})
+
+    # --- Summary JSON ---
+    n = len(frameCounts)
+    if n == 0:
+        summary = {"totalFrames": 0, "totalDetections": 0}
+    else:
+        total = sum(r["total"] for r in frameCounts)
+        avg   = total / n
+        peak  = max(r["total"] for r in frameCounts)
+        peakF = next(r["frame"] for r in frameCounts if r["total"] == peak)
+        byType = {v: sum(r[v] for r in frameCounts)
+                  for v in ["car", "truck", "bus", "motorcycle"]}
+        summary = {
+            "totalFrames":        n,
+            "totalDetections":    total,
+            "avgVehiclesPerFrame": round(avg, 2),
+            "maxVehiclesInFrame": peak,
+            "peakFrame":          peakF,
+            "countsByType":       byType,
+        }
+
+    with open(os.path.join(outputDir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+
+    print(f"\nResults saved to {outputDir}/")
+    print(f"  Per-frame counts : {csvPath}")
+    print(f"  Summary          : {outputDir}/summary.json")
+    if n > 0:
+        print(f"\n--- Summary ---")
+        print(f"  Frames processed   : {n}")
+        print(f"  Total detections   : {summary['totalDetections']}")
+        print(f"  Avg vehicles/frame : {summary['avgVehiclesPerFrame']:.2f}")
+        print(f"  Peak               : {summary['maxVehiclesInFrame']} vehicles "
+              f"in frame {summary['peakFrame']}")
+        print(f"  By type            : {summary['countsByType']}")
+    return summary
+
+
+# ===================================================================== #
+#  TODO 3a–3d — Implement these four functions                           #
+# ===================================================================== #
+
+def resolveDevice(choice: str) -> str:
+    """
+    Resolve the user's device choice to a YOLO-compatible device string.
+
+    TODO 3a — Implement this function.
+
+    Mapping:
+      "cpu"  → return "cpu"               (always CPU)
+      "cuda" → return "0"                 (GPU device 0; raise RuntimeError
+                                           if CUDA is not available)
+      "auto" → return "0" if CUDA is available, else "cpu"
+
+    YOLO uses the string "0" to indicate GPU device 0 (not "cuda").
+
+    Hints:
+      import torch
+      torch.cuda.is_available()           → True / False
+      torch.cuda.get_device_name(0)       → e.g. "Orin"
+
+    Returns:
+        str: "cpu" or "0"
+    """
+    # ---- TODO 3a: resolveDevice ----
+    raise NotImplementedError("TODO 3a: implement resolveDevice()")
+    # ---- END TODO 3a ----
+
+
+def loadModel(modelName: str, device: str) -> YOLO:
+    """
+    Load a YOLO model for inference.
+
+    TODO 3b — Implement this function.
+
+    Use the ultralytics YOLO class to load the model specified by
+    *modelName*.  The model file will be downloaded automatically on first
+    use.
+
+    The *device* parameter is used later during inference (model.predict),
+    not at load time.  Just load and return the model here.
+
+    Args:
+        modelName: Model file name, e.g. "yolov8n.pt"
+        device:    Device string ("cpu" or "0") — stored for reference
+
+    Returns:
+        YOLO: The loaded model object.
+
+    Hint:
+        model = YOLO(modelName)
+        return model
+    """
+    # ---- TODO 3b: loadModel ----
+    raise NotImplementedError("TODO 3b: implement loadModel()")
+    # ---- END TODO 3b ----
+
+
+def detectVehicles(model, frame, device, confThreshold):
+    """
+    Run YOLO on a single frame and return vehicle detections.
+
+    TODO 3c — Implement this function.
+
+    Steps:
+      1. Run the model on *frame* using the given *device* and
+         *confThreshold*.  Use verbose=False to suppress per-frame logs.
+      2. Iterate over detected boxes in results[0].boxes.
+      3. For each box whose class ID is in VEHICLE_CLASSES and whose
+         confidence ≥ confThreshold, build a dict:
+           {
+               "classId":    int(cls),
+               "className":  VEHICLE_CLASSES[int(cls)],
+               "confidence":  float(conf),
+               "bbox":        [x1, y1, x2, y2]   # floats
+           }
+      4. Return a list of these dicts.
+
+    Args:
+        model:         Loaded YOLO model
+        frame:         BGR image (numpy array from cv2.read)
+        device:        "cpu" or "0"
+        confThreshold: Minimum confidence
+
+    Returns:
+        list[dict]: One dict per detected vehicle.
+
+    Hints:
+        results = model(frame, device=device, conf=confThreshold, verbose=False)
+        boxes   = results[0].boxes
+        clsIds = boxes.cls.cpu().numpy()       # shape (N,)
+        confs  = boxes.conf.cpu().numpy()      # shape (N,)
+        xyxys  = boxes.xyxy.cpu().numpy()      # shape (N, 4)
+    """
+    # ---- TODO 3c: detectVehicles ----
+    raise NotImplementedError("TODO 3c: implement detectVehicles()")
+    # ---- END TODO 3c ----
+
+
+
+def processVideo(videoPath, model, device, confThreshold, maxFrames=0):
+    """
+    Iterate through a video, detect vehicles in each frame, and collect counts.
+
+    TODO 3d — Implement this function.
+
+    Steps:
+      1. Open the video with cv2.VideoCapture(videoPath).
+      2. Read the FPS from the capture (cap.get(cv2.CAP_PROP_FPS)).
+      3. Loop: call cap.read() to get each frame.
+         - If maxFrames > 0, stop after that many frames.
+      4. For each frame, call detectVehicles() and build a result dict:
+           {
+               "frame":       frameIndex,          # 0-based
+               "timestamp":   frameIndex / fps,     # seconds
+               "car":         <count of cars>,
+               "truck":       <count of trucks>,
+               "bus":         <count of buses>,
+               "motorcycle":  <count of motorcycles>,
+               "total":       <sum of all vehicles>,
+               "detections":  <list from detectVehicles>,
+           }
+         Append each dict to a results list.
+      5. Release the capture and return the results list.
+
+    Args:
+        videoPath:      Path to the video file
+        model:          Loaded YOLO model
+        device:         "cpu" or "0"
+        confThreshold:  Detection confidence threshold
+        maxFrames:      Stop after this many frames (0 = all)
+
+    Returns:
+        list[dict]: One entry per frame processed.
+
+    Hints:
+        cap = cv2.VideoCapture(videoPath)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        ret, frame = cap.read()          # returns (bool, ndarray | None)
+        # count vehicles by className from detections list
+        cap.release()
+    """
+    # ---- TODO 3d: processVideo ----
+    raise NotImplementedError("TODO 3d: implement processVideo()")
+    # ---- END TODO 3d ----
+
+
+# ===================================================================== #
+#  Main — provided (calls your TODO functions)                           #
+# ===================================================================== #
+
+def main():
+    args = parseArgs()
+
+    # Verify video source exists (skip check for camera indices / URLs)
+    if not args.video.startswith("rtsp") and not args.video.isdigit():
+        if not os.path.isfile(args.video):
+            print(f"Error: video file not found: {args.video}")
+            sys.exit(1)
+
+    print("=" * 60)
+    print("  Round Here, We Count Cars — Vehicle Counting Pipeline")
+    print("=" * 60)
+    print(f"  Video      : {args.video}")
+    print(f"  Model      : {args.model}")
+    print(f"  Confidence : {args.confidence}")
+    print(f"  Output     : {args.output}")
+
+    # --- Resolve device (TODO 3a) ---
+    device = resolveDevice(args.device)
+    print(f"  Device     : {device} ({'GPU' if device == '0' else 'CPU'})")
+    print("=" * 60)
+
+    # --- Load model (TODO 3b) ---
+    print("\nLoading model...")
+    t0 = time.perf_counter()
+    model = loadModel(args.model, device)
+    loadTime = time.perf_counter() - t0
+    print(f"  Model loaded in {loadTime:.2f}s")
+
+    # --- Process video (TODOs 3c, 3d) ---
+    print("\nProcessing video...")
+    t0 = time.perf_counter()
+    frameCounts = processVideo(
+        args.video, model, device, args.confidence, args.maxFrames,
+    )
+    processTime = time.perf_counter() - t0
+    nFrames = len(frameCounts)
+    fps = nFrames / processTime if processTime > 0 else 0
+    print(f"  Processed {nFrames} frames in {processTime:.2f}s ({fps:.1f} FPS)")
+
+    # --- Save annotated sample frames ---
+    if args.saveFrames > 0 and nFrames > 0:
+        os.makedirs(args.output, exist_ok=True)
+        cap = cv2.VideoCapture(args.video)
+        step = max(1, nFrames // args.saveFrames)
+        saved = 0
+        for i in range(0, nFrames, step):
+            if saved >= args.saveFrames:
+                break
+            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            ret, frame = cap.read()
+            if not ret:
+                break
+            saveAnnotatedFrame(frame, frameCounts[i]["detections"], i, args.output)
+            saved += 1
+        cap.release()
+        print(f"  Saved {saved} annotated frames to {args.output}/")
+
+    # --- Save results ---
+    summary = saveResults(frameCounts, args.output)
+
+    # --- Save timing info ---
+    timing = {
+        "modelLoadTime":  round(loadTime, 4),
+        "processingTime": round(processTime, 4),
+        "totalFrames":    nFrames,
+        "fps":            round(fps, 2),
+        "device":         device,
+    }
+    with open(os.path.join(args.output, "timing.json"), "w") as f:
+        json.dump(timing, f, indent=2)
+
+    print(f"\n  Pipeline FPS : {fps:.1f}")
+    print("  Done.")
+
+
+if __name__ == "__main__":
+    main()
