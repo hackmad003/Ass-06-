@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""
+benchmarkEdge.py — Compare YOLO model sizes on a Jetson edge device.
+
+Benchmarks inference speed (FPS) and detection count for multiple YOLO model
+sizes to find the right accuracy–speed tradeoff for edge deployment.
+
+Usage:
+    python3 benchmarkEdge.py --video data/niu00.mp4
+    python3 benchmarkEdge.py --video data/niu00.mp4 --models yolov8n,yolov8s,yolov8m
+    python3 benchmarkEdge.py --video data/niu00.mp4 --frames 200 --output logs/
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# COCO vehicle class IDs (same as countCars.py)
+# ---------------------------------------------------------------------------
+VEHICLE_CLASSES = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+
+
+# ===================================================================== #
+#  Provided helpers — do NOT modify                                      #
+# ===================================================================== #
+
+def parseArgs():
+    """Parse command-line arguments."""
+    p = argparse.ArgumentParser(
+        description="Benchmark YOLO model sizes on Jetson edge device"
+    )
+    p.add_argument("--video", required=True,
+                   help="Path to input video file")
+    p.add_argument("--models", default="yolov8n,yolov8s,yolov8m",
+                   help="Comma-separated model names (default: yolov8n,yolov8s,yolov8m)")
+    p.add_argument("--frames", type=int, default=100,
+                   help="Number of frames to benchmark (default: 100)")
+    p.add_argument("--warmup", type=int, default=5,
+                   help="Number of warmup frames (default: 5)")
+    p.add_argument("--confidence", type=float, default=0.5,
+                   help="Detection confidence threshold (default: 0.5)")
+    p.add_argument("--device", choices=["cpu", "cuda", "auto"], default="auto",
+                   help="Device for inference (default: auto)")
+    p.add_argument("--output", default="logs",
+                   help="Output directory (default: logs/)")
+    return p.parse_args()
+
+
+def resolveDevice(choice):
+    """Resolve device string (same logic as countCars.py TODO 3a)."""
+    import torch
+    if choice == "cpu":
+        return "cpu"
+    elif choice == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but not available")
+        return "0"
+    else:  # auto
+        return "0" if torch.cuda.is_available() else "cpu"
+
+
+def loadFrames(videoPath, count):
+    """Read *count* frames from *videoPath* and return as a list of arrays."""
+    cap = cv2.VideoCapture(videoPath)
+    if not cap.isOpened():
+        print(f"Error: cannot open video: {videoPath}")
+        sys.exit(1)
+    frames = []
+    while len(frames) < count:
+        ret, frame = cap.read()
+        if not ret:
+            # Loop the video if it is shorter than *count* frames
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, frame = cap.read()
+            if not ret:
+                break
+        frames.append(frame)
+    cap.release()
+    print(f"  Loaded {len(frames)} frames from {videoPath}")
+    return frames
+
+
+def countVehiclesInResults(results):
+    """Count vehicle detections in a single YOLO results object."""
+    if len(results) == 0:
+        return 0
+    boxes = results[0].boxes
+    count = 0
+    for clsId in boxes.cls.cpu().numpy():
+        if int(clsId) in VEHICLE_CLASSES:
+            count += 1
+    return count
+
+
+# ===================================================================== #
+#  TODO 4a–4d — Implement these four functions                           #
+# ===================================================================== #
+
+def warmupModel(model, frame, device, nWarmup=5):
+    """
+    Run warmup inference passes to initialize the GPU.
+
+    TODO 4a — Implement this function.
+
+    The first few inferences on GPU are slow because of one-time CUDA
+    initialization (context creation, kernel JIT compilation, memory
+    allocation).  Running a few "throwaway" passes before the real benchmark
+    ensures that timing reflects steady-state performance.
+
+    Steps:
+      1. Import torch.
+      2. Run the model on *frame* for *nWarmup* iterations:
+             model(frame, device=device, conf=0.5, verbose=False)
+      3. After the loop, if the device is GPU ("0"), call
+             torch.cuda.synchronize()
+         to ensure all GPU work is finished before returning.
+
+    Why synchronize?  GPU operations are asynchronous — model() returns
+    before the GPU is done.  Without synchronize(), your benchmark would
+    measure launch time, not actual computation time.
+
+    Args:
+        model:    Loaded YOLO model
+        frame:    A single BGR image (numpy array)
+        device:   "cpu" or "0"
+        nWarmup:  Number of warmup passes
+
+    Returns:
+        None
+    """
+    # ---- TODO 4a: warmupModel ----
+    raise NotImplementedError("TODO 4a: implement warmupModel()")
+    # ---- END TODO 4a ----
+
+
+def benchmarkModel(model, frames, device, confThreshold):
+    """
+    Time inference across *frames* and return per-frame metrics.
+
+    TODO 4b — Implement this function.
+
+    For each frame in *frames*:
+      1. Record the start time (time.perf_counter()).
+      2. Run model(frame, device=device, conf=confThreshold, verbose=False).
+      3. If device is GPU, call torch.cuda.synchronize() so the timer
+         captures the full GPU computation.
+      4. Record the end time.
+      5. Count vehicle detections using countVehiclesInResults(results).
+      6. Append the elapsed time and detection count.
+
+    After processing all frames, compute:
+      - totalTime   = sum of per-frame times
+      - meanTime    = average per-frame time
+      - fps         = len(frames) / totalTime
+      - totalVehicles = sum of per-frame detection counts
+      - meanVehicles  = average vehicles per frame
+
+    Args:
+        model:          Loaded YOLO model
+        frames:         List of BGR images (numpy arrays)
+        device:         "cpu" or "0"
+        confThreshold:  Detection confidence threshold
+
+    Returns:
+        dict with keys:
+            "perFrameMs"      : list[float]  — per-frame time in milliseconds
+            "totalTimeSec"    : float        — total time in seconds
+            "meanFrameMs"     : float        — mean per-frame time in ms
+            "fps"             : float        — frames per second
+            "totalVehicles"   : int          — total vehicle detections
+            "meanVehicles"    : float        — mean vehicles per frame
+    Hints:
+        import torch
+        elapsed = end - start              # seconds
+        perFrameMs.append(elapsed * 1000) # convert to milliseconds
+    """
+    # ---- TODO 4b: benchmarkModel ----
+    raise NotImplementedError("TODO 4b: implement benchmarkModel()")
+    # ---- END TODO 4b ----
+
+
+def generateReport(allResults, device):
+    """
+    Format a human-readable comparison table from benchmark results.
+
+    TODO 4c — Implement this function.
+
+    *allResults* is a dict mapping model names to the dicts returned by
+    benchmarkModel().  Format a table like:
+
+        Model       | FPS    | ms/frame | Vehicles/frame
+        ------------|--------|----------|---------------
+        yolov8n     |  30.2  |   33.1   |   4.3
+        yolov8s     |  18.1  |   55.2   |   5.1
+        yolov8m     |  10.4  |   96.2   |   5.4
+
+    Also include:
+      - Device used
+      - Number of frames benchmarked
+      - A one-line recommendation: which model to use for real-time
+        (≥ 15 FPS) edge deployment.
+
+    Args:
+        allResults: dict[str, dict]  — model name → benchmark results
+        device:     "cpu" or "0"
+
+    Returns:
+        str: The formatted report text.
+
+    Hints:
+        Use f-strings with alignment: f"{'yolov8n':<12}|{30.2:>8.1f}"
+        A model is "real-time capable" if fps >= 15.
+    """
+    # ---- TODO 4c: generateReport ----
+    raise NotImplementedError("TODO 4c: implement generateReport()")
+    # ---- END TODO 4c ----
+
+
+def main():
+    """
+    Orchestrate the benchmark: parse args, run each model, save results.
+
+    TODO 4d — Implement this function.
+
+    Steps:
+      1. Parse arguments with parseArgs().
+      2. Resolve the device with resolveDevice(args.device).
+      3. Load frames with loadFrames(args.video, args.frames + args.warmup).
+         Split into warmupFrames (first args.warmup) and benchFrames (rest).
+      4. For each model name in args.models.split(","):
+         a. Print which model is being benchmarked.
+         b. Load the model:  from ultralytics import YOLO; m = YOLO(name + ".pt")
+         c. Warm up:  warmupModel(m, warmupFrames[0], device, len(warmupFrames))
+         d. Benchmark: results = benchmarkModel(m, benchFrames, device, args.confidence)
+         e. Store results in a dict keyed by model name.
+      5. Generate the report with generateReport(allResults, device).
+      6. Print the report to stdout.
+      7. Save the report to  args.output/benchmarkReport.txt
+      8. Save the raw results dict to  args.output/benchmarkResults.json
+         (convert numpy types to Python types before json.dump).
+
+    Hints:
+        os.makedirs(args.output, exist_ok=True)
+        json cannot serialize numpy floats — use float() / int() casts
+    """
+    # ---- TODO 4d: main ----
+    raise NotImplementedError("TODO 4d: implement main()")
+    # ---- END TODO 4d ----
+
+
+if __name__ == "__main__":
+    main()
